@@ -1,0 +1,37 @@
+# Reviews every pull request in THIS repository and posts comments.
+# Setup: Settings → Secrets and variables → Actions → New repository secret → GROQ_API_KEY
+#        Settings → Actions → General → Workflow permissions → Read and write
+name: AI Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Multi-agent review
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEW_MODE: multi
+          VERIFY: "true"
+          METRICS_DB: /tmp/metrics.db
+        run: python cli.py "${{ github.event.pull_request.html_url }}" --post

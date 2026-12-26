@@ -1,0 +1,17 @@
+[project]
+name = "ai-code-reviewer"
+version = "2.0.0"
+description = "Multi-agent (LangGraph) code review: planner, parallel specialists, verifier"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["evals/cases_v1.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/helpers.py" = ["W293"]   # a blank context line in a diff is a single space; it must stay

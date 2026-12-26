@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reviewer-config
+data:
+  LLM_PROVIDER: "groq"
+  REVIEWER_MODEL: "openai/gpt-oss-120b"
+  PLANNER_MODEL: "openai/gpt-oss-120b"
+  VERIFIER_MODEL: "openai/gpt-oss-120b"
+  FALLBACK_MODEL: "llama-3.3-70b-versatile"
+  REVIEW_MODE: "multi"
+  VERIFY: "true"
+  MAX_CONCURRENCY: "3"
+  METRICS_DB: "/tmp/metrics.db"

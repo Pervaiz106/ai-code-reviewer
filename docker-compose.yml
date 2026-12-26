@@ -1,0 +1,13 @@
+services:
+  reviewer:
+    build: .
+    image: ai-code-reviewer:latest
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      - reviewer-data:/data
+    restart: unless-stopped
+
+volumes:
+  reviewer-data:
