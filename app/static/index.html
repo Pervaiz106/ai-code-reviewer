@@ -36,10 +36,11 @@
   button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 500; }
   button:disabled { opacity: .55; cursor: progress; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  textarea, input[type=url], select { width: 100%; border: 1px solid var(--line); border-radius: 8px; background: var(--code); padding: 10px; }
+  textarea, input[type=url], input[type=password], select { width: 100%; border: 1px solid var(--line); border-radius: 8px; background: var(--code); padding: 10px; }
   textarea { height: 380px; font: 12.5px/1.5 "IBM Plex Mono", ui-monospace, monospace; resize: vertical; white-space: pre; }
   .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; margin-top: 10px; }
   .row label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); flex: 1; min-width: 180px; }
+  .row label[hidden] { display: none; }
   #status { color: var(--muted); font-size: 13px; margin-top: 8px; min-height: 1.4em; }
   .empty { color: var(--muted); }
   .summary { font-size: 15px; }
@@ -96,6 +97,9 @@
           <option value="single">Single agent (baseline)</option>
         </select>
       </label>
+      <label id="key-row" hidden>API key
+        <input id="key" type="password" autocomplete="off">
+      </label>
       <button class="primary" id="go">Review</button>
     </div>
     <div id="status" role="status"></div>
@@ -139,6 +143,7 @@ diff --git a/README.md b/README.md
 const $ = (id) => document.getElementById(id);
 $("diff").value = EXAMPLE;
 let tab = "diff";
+fetch("/api/config").then(r => r.json()).then(c => { $("key-row").hidden = !c.api_key_required; }).catch(() => {});
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 
@@ -166,9 +171,8 @@ function renderFinding(f, dropped = false) {
 
 function render(r) {
   const out = $("results"); out.replaceChildren();
-  const crit = r.findings.length;
   out.append(el("h2", null, "Result"));
-  out.append(el("div", "summary", crit ? `${crit} finding(s)` : "No significant issues found."));
+  out.append(el("div", "summary", r.headline));
   out.append(el("div", "stats", `${r.mode === "multi" ? "Multi-agent" : "Single agent"}${r.verify ? " + verifier" : ""} · ` +
     `${r.reviewed.length} file(s) · ${r.input_tokens + r.output_tokens} tokens · $${r.cost_usd.toFixed(5)} · ${r.seconds}s`));
 
@@ -180,10 +184,12 @@ function render(r) {
     tr.append(el("td", "mono", path), who, el("td", "meta", p.focus || "")); pt.append(tr);
   }
   const pw = el("div", "wrap"); pw.append(pt); out.append(pw);
+  if (r.not_covered.length) out.append(el("p", "error", `Not fully reviewed (size limits): ${r.not_covered.join(", ")}`));
 
   out.append(el("h2", null, "Findings"));
   if (!r.findings.length) out.append(el("p", "empty", "Nothing above the severity and confidence thresholds."));
   r.findings.forEach(f => out.append(renderFinding(f)));
+  if (r.omitted) out.append(el("p", "meta", `${r.omitted} more finding(s) not shown because of the comment limit.`));
 
   if (r.dropped_by_verifier.length) {
     const d = el("details"); d.append(el("summary", null, `Removed by the verifier (${r.dropped_by_verifier.length})`));
@@ -211,7 +217,7 @@ $("go").addEventListener("click", async () => {
   if (!(body.diff || body.pr_url)) { $("status").textContent = "Paste a diff or a pull request link first."; return; }
   $("go").disabled = true; $("status").textContent = "Agents are reviewing… this takes 10–60 seconds.";
   try {
-    const res = await fetch("/api/review", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const res = await fetch("/api/review", { method: "POST", headers: { "Content-Type": "application/json", "X-API-Key": $("key").value }, body: JSON.stringify(body) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || `HTTP ${res.status}`));
     render(data); $("status").textContent = "";

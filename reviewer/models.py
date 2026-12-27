@@ -53,7 +53,8 @@ def from_llm(path: str, d: dict, agent: str) -> Finding | None:
 def _same_issue(a: Finding, b: Finding) -> bool:
     if a.path != b.path or abs(a.line - b.line) > 2:
         return False
-    if a.category == b.category:
+    # Two reports from the same agent are two problems unless the titles say otherwise.
+    if a.category == b.category and not set(a.agents) & set(b.agents):
         return True
     wa, wb = set(a.title.lower().split()), set(b.title.lower().split())
     return len(wa & wb) / max(1, min(len(wa), len(wb))) >= 0.5

@@ -9,6 +9,7 @@ load_dotenv()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")           # read PRs (higher rate limit) and post reviews
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")       # GitHub webhook signature secret
+API_KEY = os.getenv("API_KEY", "")                     # if set, POST /api/review requires it (X-API-Key header)
 
 # --- Models: one provider, a model per agent role ---
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq")       # groq | openai | anthropic | google

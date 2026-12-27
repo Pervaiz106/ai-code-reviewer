@@ -92,16 +92,44 @@ def _invoke(models, messages, tools, tool_choice):
     raise last_err
 
 
+class NoAnswerError(RuntimeError):
+    """The model never produced a usable submit_* call. Callers must not read this as 'nothing found'."""
+
+
+def _int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _read(read_file, args: dict) -> str:
+    """Run one read_file call. Bad arguments or a failed fetch go back to the model as text."""
+    try:
+        content = read_file(str(args.get("path", "")).lstrip("/"))
+    except Exception as e:
+        return f"Could not read the file: {str(e)[:120]}"
+    if content is None:
+        return "File not found."
+    return numbered(content, _int(args.get("start_line")) or 1, _int(args.get("end_line")))
+
+
 def run_tool_agent(models, system: str, user: str, submit_tool: dict,
                    read_file: Callable[[str], str | None] | None = None,
-                   max_rounds: int = 0, callbacks=None) -> AgentRun:
-    """Run an agent that may call read_file up to max_rounds times, then must call submit_tool."""
+                   max_rounds: int = 0) -> AgentRun:
+    """Run an agent that may call read_file up to max_rounds times, then must call submit_tool.
+
+    An answer without a valid submit call gets one retry, then NoAnswerError: silence is a failure,
+    never an empty (= clean) result."""
     submit_name = submit_tool["function"]["name"]
+    submit_key = submit_tool["function"]["parameters"]["required"][0]
     messages = [SystemMessage(system), HumanMessage(user)]
     run, t0 = AgentRun(), time.perf_counter()
+    lookups_left = max_rounds if read_file else 0
+    retried = False
 
-    for round_no in range(max_rounds + 1):
-        final = round_no == max_rounds or read_file is None
+    while True:
+        final = lookups_left == 0
         tools = [submit_tool] if final else [READ_FILE, submit_tool]
         msg: AIMessage = _invoke(models, messages, tools, submit_name if final else "any")
         usage = msg.usage_metadata or {}
@@ -109,27 +137,32 @@ def run_tool_agent(models, system: str, user: str, submit_tool: dict,
         run.output_tokens += usage.get("output_tokens", 0)
         run.model = (msg.response_metadata or {}).get("model_name", run.model)
 
-        if not msg.tool_calls:  # model answered in text despite instructions: ask once more
-            messages += [msg, HumanMessage(f"Call {submit_name} now.")]
-            continue
-        messages.append(msg)
+        # A malformed tool call has no id to answer, and providers reject unanswered calls: drop it.
+        messages.append(AIMessage("(malformed tool call)") if msg.invalid_tool_calls and not msg.tool_calls else msg)
+        looked_up = False
         for call in msg.tool_calls:
+            args = call.get("args") or {}
             if call["name"] == submit_name:
-                run.output = call.get("args") or {}
-                run.seconds = time.perf_counter() - t0
-                return run
-            if call["name"] == "read_file" and read_file:
-                args = call.get("args") or {}
-                content = read_file(str(args.get("path", "")).lstrip("/"))
-                result = (numbered(content, int(args.get("start_line") or 1),
-                                   int(args["end_line"]) if args.get("end_line") else None)
-                          if content is not None else "File not found.")
+                if isinstance(args.get(submit_key), list):
+                    run.output = args
+                    run.seconds = time.perf_counter() - t0
+                    return run
+                result = f"Invalid: '{submit_key}' must be a list."
+            elif call["name"] == "read_file" and not final:
+                result = _read(read_file, args)
                 run.tool_calls.append({"tool": "read_file", "path": args.get("path")})
+                looked_up = True
             else:
-                result = f"Unknown tool {call['name']}."
+                result = f"{call['name']} is not available."
             messages.append(ToolMessage(result, tool_call_id=call["id"]))
-    run.seconds = time.perf_counter() - t0
-    return run
+
+        if looked_up:
+            lookups_left -= 1
+        elif retried:
+            raise NoAnswerError(f"model never called {submit_name} correctly")
+        else:
+            retried = True
+            messages.append(HumanMessage(f"Call {submit_name} now."))
 
 
 # ---------- the four roles ----------

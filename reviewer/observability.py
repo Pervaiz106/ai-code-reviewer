@@ -1,8 +1,11 @@
 """Cost, per-review metrics (SQLite) and optional Langfuse tracing."""
+import logging
 import sqlite3
 from contextlib import contextmanager
 
 from . import config
+
+log = logging.getLogger("reviewer")
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS reviews (
     id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, mode TEXT, verify INTEGER,
@@ -28,12 +31,16 @@ def _db():
 
 
 def record(result, source: str = "api"):
-    with _db() as c:
-        c.execute("INSERT INTO reviews(source, mode, verify, files, findings, dropped, agent_calls, input_tokens,"
-                  " output_tokens, cost_usd, seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                  (source, result.mode, int(result.verify), len(result.reviewed),
-                   len(result.inline) + len(result.general), len(result.dropped), len(result.usage),
-                   result.input_tokens, result.output_tokens, result.cost_usd, round(result.seconds, 2)))
+    """Best effort: an unwritable metrics file must not cost the user a finished review."""
+    try:
+        with _db() as c:
+            c.execute("INSERT INTO reviews(source, mode, verify, files, findings, dropped, agent_calls, input_tokens,"
+                      " output_tokens, cost_usd, seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      (source, result.mode, int(result.verify), len(result.reviewed),
+                       len(result.inline) + len(result.general), len(result.dropped), len(result.usage),
+                       result.input_tokens, result.output_tokens, result.cost_usd, round(result.seconds, 2)))
+    except sqlite3.Error as e:
+        log.warning("Could not save review metrics: %s", e)
 
 
 def summary() -> dict:

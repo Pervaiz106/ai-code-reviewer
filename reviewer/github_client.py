@@ -1,23 +1,37 @@
 """Minimal GitHub REST API client: read a PR, read files, post a review."""
 import re
+from urllib.parse import quote
 
 import requests
 
 from . import config
 
 API = "https://api.github.com"
-PR_URL_RE = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+PR_URL_RE = re.compile(r"github\.com/([\w-]+)/([\w.-]+)/pull/(\d+)")
 
 
 class GitHubError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 def parse_pr_url(url: str) -> tuple[str, str, int]:
     m = PR_URL_RE.search(url or "")
-    if not m:
+    if not m or m.group(2) in (".", ".."):
         raise ValueError("Not a GitHub PR link. Expected https://github.com/<owner>/<repo>/pull/<number>")
     return m.group(1), m.group(2), int(m.group(3))
+
+
+def safe_repo_path(path: str) -> str | None:
+    """URL-safe path inside the repository, or None if it tries to leave it.
+
+    The path comes from an LLM that reads untrusted PR text. Unchecked, '../../other-repo/contents/.env'
+    would be resolved into another repository's URL and fetched with the bot's own token."""
+    parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return quote("/".join(parts), safe="/")
 
 
 class GitHub:
@@ -32,29 +46,37 @@ class GitHub:
         self._file_cache: dict[tuple[str, str], str | None] = {}
 
     def _request(self, method, path, **kw):
-        r = self.s.request(method, f"{API}{path}", timeout=30, **kw)
+        try:
+            r = self.s.request(method, f"{API}{path}", timeout=30, **kw)
+        except requests.RequestException as e:
+            raise GitHubError(f"Could not reach GitHub: {e}") from e
         if r.status_code == 403 and r.headers.get("X-RateLimit-Remaining") == "0":
-            raise GitHubError("GitHub rate limit reached. Set GITHUB_TOKEN to raise the limit to 5,000/hour.")
+            raise GitHubError("GitHub rate limit reached. Set GITHUB_TOKEN to raise the limit to 5,000/hour.", 403)
         if r.status_code == 404:
-            raise GitHubError("Not found. Check the link, or set GITHUB_TOKEN for private repositories.")
+            raise GitHubError("Not found. Check the link, or set GITHUB_TOKEN for private repositories.", 404)
         if r.status_code >= 400:
-            raise GitHubError(f"GitHub API error {r.status_code}: {r.text[:300]}")
+            raise GitHubError(f"GitHub API error {r.status_code}: {r.text[:300]}", r.status_code)
         return r
 
     def pull_request(self, owner, repo, number) -> dict:
         return self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}").json()
 
-    def pull_request_files(self, owner, repo, number) -> list[dict]:
-        files, page = [], 1
+    def _all_pages(self, path) -> list[dict]:
+        items, page = [], 1
         while True:
-            batch = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}/files",
-                                  params={"per_page": 100, "page": page}).json()
-            files += batch
+            batch = self._request("GET", path, params={"per_page": 100, "page": page}).json()
+            items += batch
             if len(batch) < 100:
-                return files
+                return items
             page += 1
 
+    def pull_request_files(self, owner, repo, number) -> list[dict]:
+        return self._all_pages(f"/repos/{owner}/{repo}/pulls/{number}/files")
+
     def file_content(self, owner, repo, path, ref) -> str | None:
+        path = safe_repo_path(path)
+        if path is None:
+            return None
         key = (path, ref)
         if key not in self._file_cache:
             try:
@@ -66,9 +88,7 @@ class GitHub:
         return self._file_cache[key]
 
     def existing_review_bodies(self, owner, repo, number) -> list[str]:
-        reviews = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}/reviews",
-                                params={"per_page": 100}).json()
-        return [r.get("body") or "" for r in reviews]
+        return [r.get("body") or "" for r in self._all_pages(f"/repos/{owner}/{repo}/pulls/{number}/reviews")]
 
     def post_review(self, owner, repo, number, commit_id, body, comments):
         """comments: [{"path", "line", "side": "RIGHT", "body"}]"""

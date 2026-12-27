@@ -10,6 +10,7 @@ Metrics (higher is better unless noted):
   precision   comments pointing at a planted bug / all comments
   clean_fp    comments on clean changes (lower is better; should be 0)
   tokens, cost per case, seconds per case (lower is better)
+  errors      cases that could not be completed (e.g. rate limits); left out of every other metric
 
 Run:  python -m evals.run_eval                          (all modes, all cases)
       python -m evals.run_eval --modes single multi+verify --cases sql_injection n_plus_one_query
@@ -58,12 +59,22 @@ def run_mode(reviewer, mode_name, cases) -> dict:
     mode, verify = MODES[mode_name]
     totals = {"expected": 0, "caught": 0, "comments": 0, "true_comments": 0, "clean_fp": 0,
               "tokens": 0, "cost": 0.0, "seconds": 0.0, "agent_calls": 0, "dropped": 0}
-    rows = []
+    rows, errors = [], 0
     print(f"\n=== {mode_name} ===")
     for case in cases:
         read_file = lambda p, c=case: c["after"] if p.lstrip("/") == c["path"] else None  # noqa: E731
-        r = reviewer.review_files([{"path": case["path"], "patch": make_diff(case)}],
-                                  read_file=read_file, mode=mode, verify=verify)
+        try:
+            r = reviewer.review_files([{"path": case["path"], "patch": make_diff(case)}],
+                                      read_file=read_file, mode=mode, verify=verify)
+            problem = "; ".join(r.notes) if r.incomplete else ""
+        except Exception as e:      # one bad case must not throw away a 30-minute run
+            problem = str(e) or type(e).__name__
+        if problem:                 # an outage says nothing about review quality
+            errors += 1
+            print(f"  {'ERROR':<8}{case['id']:<28}{problem[:150]}")
+            rows.append({"id": case["id"], "status": "ERROR", "notes": [problem]})
+            time.sleep(PAUSE)
+            continue
         findings = r.inline + r.general
         s = score_case(case, findings)
         for k in ("expected", "caught", "comments", "true_comments", "clean_fp"):
@@ -81,10 +92,11 @@ def run_mode(reviewer, mode_name, cases) -> dict:
               f"  dropped={len(r.dropped)}  {r.seconds:.1f}s")
         rows.append({"id": case["id"], "status": status, **s, "notes": r.notes})
         time.sleep(PAUSE)
-    n = len(cases)
+    n = max(1, len(cases) - errors)
     return {"recall": totals["caught"] / totals["expected"] if totals["expected"] else 0,
             "precision": totals["true_comments"] / totals["comments"] if totals["comments"] else 1.0,
             "clean_fp": totals["clean_fp"],
+            "errors": errors,
             "tokens_per_case": round(totals["tokens"] / n),
             "cost_per_case_usd": round(totals["cost"] / n, 6),
             "seconds_per_case": round(totals["seconds"] / n, 1),
@@ -101,15 +113,16 @@ def main():
     cases = [c for c in CASES if not args.cases or c["id"] in args.cases]
 
     reviewer = Reviewer()
+    reviewer.provider.get("reviewer")   # fail now, not once per case, if the API key is missing
     results = {m: run_mode(reviewer, m, cases) for m in args.modes}
 
     print(f"\nModel: {config.LLM_PROVIDER}:{config.REVIEWER_MODEL} · {len(cases)} cases "
           f"({sum(1 for c in cases if c['bugs'])} with bugs, {sum(1 for c in cases if not c['bugs'])} clean)\n")
-    header = f"{'mode':<14}{'recall':>8}{'precision':>11}{'clean FP':>10}{'tokens':>9}{'$/case':>10}{'s/case':>8}{'calls':>7}"
+    header = f"{'mode':<14}{'recall':>8}{'precision':>11}{'clean FP':>10}{'tokens':>9}{'$/case':>10}{'s/case':>8}{'calls':>7}{'errors':>8}"
     print(header + "\n" + "-" * len(header))
     for m, r in results.items():
         print(f"{m:<14}{r['recall']:>8.0%}{r['precision']:>11.0%}{r['clean_fp']:>10}{r['tokens_per_case']:>9}"
-              f"{r['cost_per_case_usd']:>10.5f}{r['seconds_per_case']:>8}{r['agent_calls_per_case']:>7}")
+              f"{r['cost_per_case_usd']:>10.5f}{r['seconds_per_case']:>8}{r['agent_calls_per_case']:>7}{r['errors']:>8}")
 
     out = Path(__file__).parent / "results.json"
     out.write_text(json.dumps({"model": config.REVIEWER_MODEL, "results": results}, indent=2))

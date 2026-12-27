@@ -10,11 +10,15 @@ import json
 import sys
 
 from reviewer import observability
-from reviewer.github_client import GitHub, GitHubError
-from reviewer.pipeline import Reviewer, format_comment, format_summary, post_review
+from reviewer.github_client import GitHub, GitHubError, parse_pr_url
+from reviewer.pipeline import Reviewer, already_reviewed, format_comment, format_summary, post_review
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):      # Windows pipes default to cp1252: no emoji, no Urdu
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     p = argparse.ArgumentParser(description="Multi-agent AI code review")
     p.add_argument("target", help="Pull request link, or '-' to read a diff from stdin")
     p.add_argument("--mode", choices=["multi", "single"], default=None, help="Default: REVIEW_MODE (multi)")
@@ -22,6 +26,8 @@ def main():
     p.add_argument("--post", action="store_true", help="Post the review on GitHub (needs GITHUB_TOKEN)")
     p.add_argument("--json", action="store_true", help="Print JSON")
     args = p.parse_args()
+    if args.post and args.target == "-":
+        p.error("--post needs a pull request link")
 
     reviewer = Reviewer()
     kw = {"mode": args.mode, "verify": False if args.no_verify else None}
@@ -30,7 +36,11 @@ def main():
             result, pr, gh = reviewer.review_diff(sys.stdin.read(), **kw), None, None
         else:
             gh = GitHub()
-            result, pr = reviewer.review_pull_request(args.target, gh=gh, **kw)
+            pr = gh.pull_request(*parse_pr_url(args.target))
+            if args.post and already_reviewed(gh, args.target, pr):
+                print("This commit was already reviewed.", file=sys.stderr)
+                return
+            result, pr = reviewer.review_pull_request(args.target, gh=gh, pr=pr, **kw)
     except (GitHubError, ValueError, RuntimeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -44,9 +54,6 @@ def main():
             print(f"\n--- {f.path}:{f.line} ---\n{format_comment(f)}")
 
     if args.post:
-        if pr is None:
-            print("--post needs a pull request link.", file=sys.stderr)
-            sys.exit(1)
         try:
             posted = post_review(gh, args.target, result, pr)
             print("Posted review on GitHub." if posted else "This commit was already reviewed.", file=sys.stderr)

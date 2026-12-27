@@ -8,22 +8,26 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 
 from reviewer import config, observability
-from reviewer.github_client import GitHub, GitHubError
-from reviewer.pipeline import Reviewer, post_review
+from reviewer.github_client import GitHub, GitHubError, parse_pr_url
+from reviewer.pipeline import Reviewer, already_reviewed, post_review
 
 log = logging.getLogger("reviewer")
 STATIC = Path(__file__).parent / "static"
 PR_ACTIONS = {"opened", "synchronize", "reopened", "ready_for_review"}
 
-app = FastAPI(title="AI Code Reviewer", version="2.0",
+app = FastAPI(title="AI Code Reviewer", version="2.1",
               description="Multi-agent (LangGraph) code review: planner, parallel specialists, verifier.")
 _reviewer: Reviewer | None = None
+
+if config.GITHUB_TOKEN and not config.API_KEY:
+    log.warning("API_KEY is not set: anyone who can reach this server can review PRs with your GITHUB_TOKEN."
+                " Fine on localhost; set API_KEY before you deploy.")
 
 
 def get_reviewer() -> Reviewer:
@@ -44,7 +48,7 @@ class ReviewRequest(BaseModel):
     pr_url: str | None = Field(None, description="https://github.com/<owner>/<repo>/pull/<n>")
     mode: Literal["multi", "single"] = "multi"
     verify: bool = True
-    post: bool = Field(False, description="Post the review on the PR (needs GITHUB_TOKEN with write access)")
+    post: bool = Field(False, description="Post the review on the PR (needs API_KEY, and GITHUB_TOKEN with write access)")
 
     @model_validator(mode="after")
     def one_source(self):
@@ -53,6 +57,11 @@ class ReviewRequest(BaseModel):
         if self.post and not self.pr_url:
             raise ValueError("'post' only works with 'pr_url'.")
         return self
+
+
+def require_api_key(x_api_key: str = Header("")):
+    if config.API_KEY and not hmac.compare_digest(x_api_key.encode(), config.API_KEY.encode()):
+        raise HTTPException(401, "Missing or wrong X-API-Key header.")
 
 
 def _run(req: ReviewRequest) -> dict:
@@ -70,8 +79,10 @@ def _run(req: ReviewRequest) -> dict:
     return out
 
 
-@app.post("/api/review", summary="Review a diff or a GitHub pull request")
+@app.post("/api/review", summary="Review a diff or a GitHub pull request", dependencies=[Depends(require_api_key)])
 async def review(req: ReviewRequest):
+    if req.post and not config.API_KEY:     # never let anonymous callers write to GitHub with our token
+        raise HTTPException(403, "Posting through the API is disabled until API_KEY is set on the server.")
     try:
         return await run_in_threadpool(_run, req)
     except ValueError as e:
@@ -85,7 +96,11 @@ async def review(req: ReviewRequest):
 def _review_and_post(pr_url: str):
     try:
         gh = GitHub()
-        result, pr = get_reviewer().review_pull_request(pr_url, gh=gh)
+        pr = gh.pull_request(*parse_pr_url(pr_url))
+        if already_reviewed(gh, pr_url, pr):    # e.g. a redelivered webhook
+            log.info("Skipped %s: this commit was already reviewed", pr_url)
+            return
+        result, pr = get_reviewer().review_pull_request(pr_url, gh=gh, pr=pr)
         observability.record(result, "webhook")
         post_review(gh, pr_url, result, pr)
         log.info("Reviewed %s: %d findings", pr_url, len(result.inline) + len(result.general))
@@ -129,7 +144,7 @@ def metrics():
 def active_config():
     return {"provider": config.LLM_PROVIDER, "reviewer_model": config.REVIEWER_MODEL,
             "planner_model": config.PLANNER_MODEL, "verifier_model": config.VERIFIER_MODEL,
-            "default_mode": config.REVIEW_MODE, "verify": config.VERIFY,
+            "api_key_required": bool(config.API_KEY), "default_mode": config.REVIEW_MODE, "verify": config.VERIFY,
             "min_severity": config.MIN_SEVERITY, "min_confidence": config.MIN_CONFIDENCE}
 
 

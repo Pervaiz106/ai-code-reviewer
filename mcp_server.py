@@ -6,6 +6,7 @@
 Tools are read-only: they return findings and never post to GitHub.
 """
 import sys
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
@@ -27,18 +28,18 @@ def reviewer() -> Reviewer:
 
 def _compact(result) -> dict:
     d = result.to_dict()
-    return {k: d[k] for k in ("findings", "dropped_by_verifier", "plan", "skipped", "notes",
+    return {k: d[k] for k in ("headline", "findings", "dropped_by_verifier", "plan", "skipped", "not_covered", "omitted", "notes",
                               "cost_usd", "seconds", "summary_markdown")}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
-def review_diff(diff: str, mode: str = "multi", verify: bool = True) -> dict:
+def review_diff(diff: str, mode: Literal["multi", "single"] = "multi", verify: bool = True) -> dict:
     """Review a unified diff (e.g. output of `git diff`). mode: 'multi' (default) or 'single'."""
     return _compact(reviewer().review_diff(diff, mode=mode, verify=verify))
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-def review_pull_request(pr_url: str, mode: str = "multi", verify: bool = True) -> dict:
+def review_pull_request(pr_url: str, mode: Literal["multi", "single"] = "multi", verify: bool = True) -> dict:
     """Review a GitHub pull request by link. Does not post anything to GitHub."""
     result, _ = reviewer().review_pull_request(pr_url, mode=mode, verify=verify)
     return _compact(result)

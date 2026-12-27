@@ -8,7 +8,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-webhook-009688?logo=fastapi&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-6E56CF)
 ![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-30%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-64%20passing-brightgreen)
 
 ---
 
@@ -50,6 +50,7 @@ The three expert agents run **in parallel**. A README change gets no reviewers a
 | The verifier can only remove findings, never add them | Keeps it a clear precision filter |
 | No style comments, severity and confidence thresholds | Noisy bots get switched off; this one speaks only when it matters |
 | A failing agent degrades the review, but "all failed" is an error | A bot that says "✅ no issues" after reviewing nothing is dangerous |
+| The pull request is treated as untrusted input | Anyone can write "ignore your instructions" in a PR; see [§17](#17-design-decisions) |
 | Model per role | Planning and verifying are easier than finding bugs, so they can use a cheaper model |
 
 ## Try it in 3 commands
@@ -130,7 +131,7 @@ flowchart TD
 - **Consolidation:** when two independent agents flag the same line, that's evidence, so confidence goes up by 0.1 per extra agent.
 - **Verifier:** false positives are the #1 reason developers switch off review bots. A skeptical second pass judges each finding against the diff.
 
-**Failure policy:** if the planner fails, every specialist reviews every code file (favoring recall). If one specialist fails, the others still report. If the verifier fails, findings are kept unverified. Every fallback is listed in the review's notes. If **all** reviewers fail, the review errors out instead of claiming the code is clean.
+**Failure policy:** if the planner fails, every specialist reviews every code file (favoring recall). If one specialist fails, the others still report. If the verifier fails, findings are kept unverified. Every fallback is listed in the review's notes. If **all** reviewers fail, the review errors out instead of claiming the code is clean. An agent that never submits a valid answer counts as failed, not as "found nothing".
 
 ---
 
@@ -211,7 +212,7 @@ python cli.py <url> --mode single --no-verify                          # baselin
 python cli.py <url> --json                                             # JSON output
 ```
 
-Posting is idempotent: the same commit is never reviewed twice.
+Posting is idempotent: with `--post`, a commit that already has a review is skipped before any tokens are spent.
 
 ---
 
@@ -251,7 +252,7 @@ Open the pull request on GitHub, watch the **Actions** tab (about 1–2 minutes)
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/review` | `{"diff": "..."}` or `{"pr_url": "...", "post": false}`; optional `"mode": "multi" \| "single"`, `"verify": true` |
+| POST | `/api/review` | `{"diff": "..."}` or `{"pr_url": "...", "post": false}`; optional `"mode": "multi" \| "single"`, `"verify": true`. Needs the `X-API-Key` header if `API_KEY` is set |
 | POST | `/api/github/webhook` | GitHub webhook receiver (signature verified) |
 | GET | `/api/metrics` | Reviews, avg tokens, avg cost, avg findings, verifier drops, p50/p95 seconds |
 | GET | `/api/config` | Active models and thresholds |
@@ -261,6 +262,8 @@ Open the pull request on GitHub, watch the **Actions** tab (about 1–2 minutes)
 curl -X POST http://127.0.0.1:8000/api/review -H "Content-Type: application/json" \
      -d '{"pr_url": "https://github.com/owner/repo/pull/1"}'
 ```
+
+**Set `API_KEY` before you deploy.** Without it, anyone who can reach the service can spend your LLM quota and read private PRs through your `GITHUB_TOKEN`. That's fine on localhost, so the key is optional there, but `"post": true` is refused until it's set. The web UI asks for the key when the server needs one.
 
 ### Webhook mode (an alternative to GitHub Actions)
 
@@ -310,7 +313,7 @@ Over HTTP instead: `python mcp_server.py --http` (serves `http://127.0.0.1:8002/
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 30 passed, offline, no API key
+pytest -q          # 64 passed, offline, no API key
 ruff check .
 ```
 Role-aware fake models drive the real LangGraph graph, so the tests check the actual multi-agent behavior:
@@ -322,6 +325,8 @@ Role-aware fake models drive the real LangGraph graph, so the tests check the ac
 - Planner, specialist and verifier failures degrade gracefully, and all-failed raises an error.
 - Line validation, thresholds and idempotent posting work.
 - Webhook signatures, the API, the MCP tools and the benchmark itself are checked.
+- Hostile input is handled: `read_file` can't leave the repository, and the planner can't be talked into skipping code.
+- "No issues found" never appears after a truncated, skipped or unanswered review.
 
 **Evaluation with the real model** (see §3):
 ```bash
@@ -330,7 +335,7 @@ python -m evals.run_eval --modes single multi+verify        # just two modes
 python -m evals.run_eval --cases sql_injection n_plus_one_query
 EVAL_PAUSE=5 python -m evals.run_eval                       # slower, for strict rate limits
 ```
-A full run takes about 15–30 minutes on Groq's free tier. Results are saved to `evals/results.json`. You can also run it from GitHub: **Actions → CI → Run workflow**.
+A full run takes about 15–30 minutes on Groq's free tier. Cases that fail (for example on rate limits) are listed as `ERROR` and left out of the scores. Results are saved to `evals/results.json`. You can also run it from GitHub: **Actions → CI → Run workflow**.
 
 ---
 
@@ -366,7 +371,7 @@ The service is stateless, so it runs **2 replicas** with readiness and liveness 
 **Cloud Run** (free tier; needs a billing account)
 ```bash
 gcloud run deploy ai-code-reviewer --source . --region asia-south1 --allow-unauthenticated \
-  --set-env-vars GROQ_API_KEY=your_key,WEBHOOK_SECRET=your_secret,GITHUB_TOKEN=your_token
+  --set-env-vars GROQ_API_KEY=your_key,WEBHOOK_SECRET=your_secret,GITHUB_TOKEN=your_token,API_KEY=any_long_random_string
 ```
 The resulting `https://` URL can be used directly as the GitHub webhook URL. Render, Railway and Fly.io also work from the Dockerfile.
 
@@ -379,6 +384,7 @@ The resulting `https://` URL can be used directly as the GitHub webhook URL. Ren
 | `GROQ_API_KEY` | Groq key | — |
 | `GITHUB_TOKEN` | Read PRs / post reviews | empty |
 | `WEBHOOK_SECRET` | Verifies GitHub webhook signatures | empty (webhook disabled) |
+| `API_KEY` | Required in the `X-API-Key` header of `POST /api/review`; enables posting through the API | empty (open, no posting) |
 | `REVIEW_MODE` | `multi` or `single` | `multi` |
 | `VERIFY` | Run the verifier agent | `true` |
 | `MAX_CONCURRENCY` | Parallel agent calls | `3` |
@@ -408,7 +414,9 @@ The resulting `https://` URL can be used directly as the GitHub webhook URL. Ren
 | `Not found` for a PR | Check the link; private repos need a token with access. |
 | Action: `Resource not accessible by integration` | Workflow permissions → **Read and write**. |
 | Action skipped | It skips drafts and PRs from forks (secrets aren't available to forks). |
-| `422` when posting | The PR changed during the review; re-run the job. |
+| Findings are in the summary instead of on the lines | GitHub rejected an inline comment (usually the PR changed during the review), so everything was posted in the summary. |
+| `401` / `403` from `/api/review` | Send the `X-API-Key` header; posting also needs `API_KEY` set on the server. |
+| "Not fully reviewed because of the size limits" | Split the PR, or raise `MAX_FILES` / `MAX_PATCH_CHARS`. |
 | Webhook deliveries show `401` | `WEBHOOK_SECRET` differs between GitHub and the service, or content type isn't `application/json`. |
 | Webhook shows `503` | `WEBHOOK_SECRET` isn't set on the service. |
 | No comments, but findings in the summary | They point at lines outside the diff, so they're listed under "Other findings". |
@@ -423,7 +431,8 @@ The resulting `https://` URL can be used directly as the GitHub webhook URL. Ren
 
 - **Measure before you multiply agents.** The ablation in §3 decides whether multi-agent earns its cost. The answer can depend on the model.
 - **Structured output through forced tool calls.** Planner, specialists and verifier all answer by calling a `submit_*` tool with a JSON schema. That gives valid JSON on every provider, and the output is then validated again in code.
-- **Trust, but verify, the planner.** Unknown reviewer names are dropped, and files it forgets get a full review. A planner mistake can cost tokens but can't silently skip code.
+- **Trust, but verify, the planner.** Unknown reviewer names are dropped, files it forgets get a full review, and only documentation may go without a reviewer. A planner mistake can cost tokens but can't silently skip code.
+- **The pull request is untrusted input.** A PR can contain text aimed at the reviewer. Every prompt says so, but prompts can be ignored, so the limits that matter are in code: `read_file` paths can't leave the repository, the planner can't skip code, and MCP tools can't post. A determined author may still talk a model out of a finding, so this doesn't replace human review.
 - **Agreement is evidence.** Independent agents flagging the same line raises confidence. The verifier then judges each finding against the diff.
 - **Degrade, don't die, but never lie.** Individual agent failures are tolerated and reported. A review where every agent failed is an error, never "✅ no issues".
 - **Line-number grounding.** Diffs are shown with real line numbers, and every finding is checked against the lines GitHub will accept, so comments never fail to post because of a hallucinated line.
@@ -455,7 +464,7 @@ ai-code-reviewer/
 ├── evals/
 │   ├── cases.py           # 17-case benchmark (13 planted bugs, 4 clean traps)
 │   └── run_eval.py        # Ablation: single vs multi vs multi+verify
-├── tests/                 # 30 offline tests with role-aware fake models
+├── tests/                 # 64 offline tests with role-aware fake models
 ├── demo/                  # Buggy file for a demo PR; workflow for other repos
 ├── k8s/                   # Deployment (2 replicas), Service, ConfigMap, Secret example
 ├── .github/workflows/     # ci.yml (lint, tests, Docker smoke test, eval); ai-review.yml

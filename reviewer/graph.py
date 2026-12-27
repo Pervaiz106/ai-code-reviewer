@@ -31,6 +31,7 @@ from .diff_parser import snap_line
 from .models import SEVERITY_ORDER, Finding, consolidate, from_llm
 
 DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+MIN_REVIEWERS = ["correctness", "security"]     # for code files the planner left without a reviewer
 
 
 class FileInput(TypedDict):
@@ -40,6 +41,7 @@ class FileInput(TypedDict):
     context: list[int]
     n_added: int
     n_removed: int
+    truncated: bool
 
 
 class ReviewState(TypedDict, total=False):
@@ -68,13 +70,18 @@ def default_plan(files: list[FileInput], mode: str) -> dict:
 
 
 def sanitize_plan(raw: dict, files: list[FileInput]) -> dict:
-    """Trust but verify the planner: unknown reviewers are dropped; files it forgot get every specialist."""
+    """Trust but verify the planner: unknown reviewers are dropped, files it forgot get every specialist,
+    and only documentation may go unreviewed (a PR could try to talk the planner into skipping code)."""
     plan = default_plan(files, "multi")
     by_path = {f["path"] for f in files}
     for entry in raw.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
         path = entry.get("path")
         if path in by_path:
             reviewers = [r for r in entry.get("reviewers") or [] if r in config.SPECIALISTS]
+            if not reviewers and not path.lower().endswith(DOC_SUFFIXES):
+                reviewers = MIN_REVIEWERS
             plan[path] = {"reviewers": list(dict.fromkeys(reviewers)), "focus": str(entry.get("focus") or "")[:300]}
     return plan
 
